@@ -7,6 +7,7 @@ This script:
 3. Computes shortest paths between selected sites using OSM road network and Dijkstra algorithm
 4. Adds the paths to the map for visualization
 """
+import datetime
 
 import pandas as pd
 import folium
@@ -14,16 +15,18 @@ import osmnx as ox
 import networkx as nx
 from shapely.geometry import Point
 from sklearn.cluster import KMeans
+from sympy import false
 
 # --- 1. Load data ---
 df = pd.read_csv("sites_with_selection_flag.csv")
+df.columns = df.columns.str.strip()  # remove trailing spaces in column names
 selected = df[df["selected"] == 1]
 non_selected = df[df["selected"] == 0]
 
 print(f"Total sites: {len(df)}, Selected: {len(selected)}")
 
 # --- Clustering selected sites ---
-n_clusters = 3  # number of clusters/hubs
+n_clusters = 2  # number of clusters/hubs
 coords = selected[['lon', 'lat']].values
 kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
 selected = selected.copy()  # to avoid modifying original
@@ -45,7 +48,7 @@ for cluster in range(n_clusters):
 # Center on the mean of selected sites
 center_lat = selected["lat"].mean()
 center_lon = selected["lon"].mean()
-m = folium.Map(location=[center_lat, center_lon], zoom_start=10)
+m = folium.Map(location=[center_lat, center_lon], zoom_start=10, tiles='cartodbpositron')
 
 # Colors for clusters
 cluster_colors = ['red', 'blue', 'green', 'purple', 'orange']
@@ -81,8 +84,8 @@ for _, row in non_selected.iterrows():
 print("Downloading road network around each selected site...")
 G = None
 for idx, row in selected.iterrows():
-    print(f"Downloading graph for site {row['site_id']}...")
-    g = ox.graph_from_point((row["lat"], row["lon"]), dist=10000, network_type="drive", simplify=True)  # 10km radius
+    print(datetime.datetime.now(), f"Downloading graph for site {row['site_id']}...")
+    g = ox.graph_from_point((row["lat"], row["lon"]), dist=25000, network_type="all", simplify=True)
     if G is None:
         G = g
     else:
@@ -99,15 +102,84 @@ for _, row in selected.iterrows():
 
 print(f"Site nodes: {site_nodes}")
 
-# Find nearest nodes for hubs
+# Compute all pairs shortest paths for optimization
+all_paths_info = {}
+for i in range(len(site_nodes)):
+    for j in range(i+1, len(site_nodes)):
+        node1 = site_nodes[i]
+        node2 = site_nodes[j]
+        try:
+            path_nodes = nx.shortest_path(G, node1, node2, weight="length")
+            path_length = nx.shortest_path_length(G, node1, node2, weight="length") / 1000
+            all_paths_info[(i, j)] = {
+                "length_km": path_length,
+                "site_ids": (selected.iloc[i]["site_id"], selected.iloc[j]["site_id"])
+            }
+            print(f"All pairs: {selected.iloc[i]['site_id']} - {selected.iloc[j]['site_id']}: {path_length:.2f} km")
+        except nx.NetworkXNoPath:
+            all_paths_info[(i, j)] = {"length_km": float('inf')}
+
+# --- Optimize hub locations within clusters ---
+# Build distance matrix from all_paths_info
+dist_matrix = {}
+for key, info in all_paths_info.items():
+    if 'site_ids' in info:
+        i, j = key
+        dist = info['length_km']
+        site_i = info['site_ids'][0]
+        site_j = info['site_ids'][1]
+        dist_matrix[(site_i, site_j)] = dist
+        dist_matrix[(site_j, site_i)] = dist
+
+# For each cluster, find the site that minimizes sum of distances to others
+optimized_hubs = {}
+for cluster in range(n_clusters):
+    sites_in_cluster = selected[selected['cluster'] == cluster]
+    site_ids_in_cluster = sites_in_cluster['site_id'].tolist()
+    if len(site_ids_in_cluster) == 1:
+        optimized_hubs[cluster] = site_ids_in_cluster[0]
+        continue
+    min_sum = float('inf')
+    best_hub = None
+    for hub_candidate in site_ids_in_cluster:
+        total_dist = 0
+        for site in site_ids_in_cluster:
+            if site != hub_candidate:
+                total_dist += dist_matrix.get((hub_candidate, site), float('inf'))
+        if total_dist < min_sum:
+            min_sum = total_dist
+            best_hub = hub_candidate
+    if best_hub is None:
+        best_hub = site_ids_in_cluster[0]  # fallback to first site
+        min_sum = float('inf')
+    optimized_hubs[cluster] = best_hub
+    print(f"  Optimized hub for cluster {cluster}: {best_hub} (total dist: {min_sum:.2f} km)")
+
+# Use centroids as hubs, but place them on the nearest roads for accessibility
+hubs_df = pd.DataFrame()
+hub_nodes = []
+for i, centroid in enumerate(centroids):
+    nearest_node = ox.distance.nearest_nodes(G, centroid[0], centroid[1])  # lon, lat
+    # Use coordinates of the nearest road node for hub location
+    hub_lat = nodes_gdf.loc[nearest_node, 'y']
+    hub_lon = nodes_gdf.loc[nearest_node, 'x']
+    hubs_df = pd.concat([hubs_df, pd.DataFrame([{
+        'lon': hub_lon,
+        'lat': hub_lat,
+        'cluster': i,
+        'site_id': f'Centroid_{i}'  # label as centroid
+    }])], ignore_index=True)
+    hub_nodes.append(nearest_node)
+
+# Find nearest nodes for optimized hubs
 hub_nodes = []
 for _, hub in hubs_df.iterrows():
     nearest_node = ox.distance.nearest_nodes(G, hub["lon"], hub["lat"])
     hub_nodes.append(nearest_node)
 
-print(f"Hub nodes: {hub_nodes}")
+print(f"Optimized Hub nodes: {hub_nodes}")
 
-# Compute shortest paths from each site to its cluster hub
+# Compute shortest paths from each site to its optimized cluster hub
 paths_info = {}
 cluster_colors = ['red', 'blue', 'green', 'purple', 'orange']
 
